@@ -1055,6 +1055,133 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
+def _kanban_cfg_read() -> dict:
+    """Best-effort read of the active profile's ``kanban`` config section."""
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config()
+        return cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _fleet_assignee_maps(
+    kanban_cfg: Optional[dict] = None,
+) -> tuple[dict[str, str], set[str]]:
+    """Return ``(aliases, external_names)`` for Kanban assignees.
+
+    ``aliases`` maps a short alias to a real LOCAL profile name (e.g. the
+    archived-profile / fleet alias ``v1k1`` → ``default``).  Sources:
+    ``kanban.assignee_aliases`` (dict) and, when ``kanban.fleet_registry``
+    points at a fleet.yaml, its ``aliases_pi`` plus ``agents`` entries whose
+    ``machine`` is this node.
+
+    ``external_names`` are assignees routed to ANOTHER machine by fleetd —
+    valid targets, but not spawnable by the local dispatcher.
+
+    Both are read best-effort: any error yields empty maps so the legacy
+    behaviour is preserved.
+    """
+    cfg = _kanban_cfg_read() if kanban_cfg is None else kanban_cfg
+    aliases: dict[str, str] = {}
+    external: set[str] = set()
+    raw_aliases = cfg.get("assignee_aliases") or {}
+    if isinstance(raw_aliases, dict):
+        for alias, profile in raw_aliases.items():
+            if alias and profile:
+                aliases[str(alias).strip().lower()] = str(profile).strip().lower()
+    registry = cfg.get("fleet_registry")
+    if registry:
+        try:
+            from pathlib import Path
+
+            import yaml
+
+            path = Path(str(registry)).expanduser()
+            if path.is_file():
+                data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                if isinstance(data, dict):
+                    mother = str((data.get("broker") or {}).get("machine") or "").strip()
+                    for alias, profile in (data.get("aliases_pi") or {}).items():
+                        if alias and profile:
+                            aliases.setdefault(
+                                str(alias).strip().lower(),
+                                str(profile).strip().lower(),
+                            )
+                    for alias, route in (data.get("agents") or {}).items():
+                        if not alias or not isinstance(route, dict):
+                            continue
+                        machine = str(route.get("machine") or "").strip()
+                        profile = str(route.get("profile") or alias).strip().lower()
+                        if mother and machine == mother:
+                            aliases.setdefault(str(alias).strip().lower(), profile)
+                        else:
+                            external.add(str(alias).strip().lower())
+        except Exception:
+            pass
+    return aliases, external
+
+
+def resolve_assignee(
+    assignee: Optional[str],
+    *,
+    kanban_cfg: Optional[dict] = None,
+    enforce: Optional[bool] = None,
+) -> Optional[str]:
+    """Canonicalise an assignee through the fleet alias map, and refuse unknowns.
+
+    A task assigned to a name that is neither a Hermes profile on disk nor a
+    routable fleet-external name used to sit ``ready`` forever: the dispatcher
+    buckets it as ``skipped_nonspawnable`` ("terminal lane, OK").  Measured
+    2026-12-15: 6 cards created with the archived name ``v1k1`` sat 39 min in
+    ``ready`` with no error.  With ``kanban.strict_assignee: true`` this raises
+    ``ValueError`` at creation / assignment time instead.
+
+    Aliases are ALWAYS resolved (even without ``strict_assignee``) so a card
+    created as ``v1k1`` lands on ``default`` directly.
+    """
+    if assignee is None:
+        return None
+    cfg = _kanban_cfg_read() if kanban_cfg is None else kanban_cfg
+    name = _canonical_assignee(assignee)
+    if not name:
+        return None
+    aliases, external = _fleet_assignee_maps(cfg)
+    canonical = aliases.get(name, name)
+    if enforce is None:
+        enforce = bool(cfg.get("strict_assignee", False))
+    if not enforce:
+        return canonical
+    terminal = {
+        str(x).strip().lower() for x in (cfg.get("terminal_lanes") or [])
+    }
+    if canonical in external or canonical in terminal:
+        return canonical
+    try:
+        from hermes_cli.profiles import profile_exists
+        if profile_exists(canonical):
+            return canonical
+    except Exception:
+        # Cannot introspect the profile store — stay permissive rather than
+        # refusing a legitimate assignee.
+        return canonical
+    known = sorted(
+        set(aliases.keys())
+        | set(aliases.values())
+        | external
+        | terminal
+        | {"default"}
+    )
+    shown = ", ".join(known[:40]) + (" …" if len(known) > 40 else "")
+    hint = ""
+    if name in aliases or assignee != canonical:
+        hint = f" (alias resolution: {assignee!r} → {canonical!r})"
+    raise ValueError(
+        f"unknown assignee {assignee!r}{hint}: not a Hermes profile on this "
+        f"machine and not a fleet-registry route. Known assignees: {shown}"
+    )
+
+
 def _resolve_project_link(
     conn: sqlite3.Connection, project_id: Optional[str], project_source_task_id: Optional[str],
     workspace_kind: str, workspace_path: Optional[str], owner: Optional[str] = None,
@@ -1172,7 +1299,7 @@ def create_task(
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
-    assignee = _canonical_assignee(assignee)
+    assignee = resolve_assignee(assignee)
     if not title or not title.strip():
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
@@ -1434,7 +1561,7 @@ def list_tasks(
 
 def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) -> bool:
     """Assign/reassign; raises RuntimeError while the task is running under a claim."""
-    profile = _canonical_assignee(profile)
+    profile = resolve_assignee(profile)
     with write_txn(conn):
         row = conn.execute(
             "SELECT status, claim_lock, assignee FROM tasks WHERE id = ?", (task_id,)
@@ -1698,6 +1825,7 @@ def list_comments_after(
 class AttachmentTooLarge(ValueError):
     """Attachment over the size cap. A ``ValueError`` so generic 400 handlers
     still catch it while the tool/CLI can give a 413-style message."""
+
 
 
 def _safe_attachment_name(raw: str) -> str:
@@ -3808,7 +3936,8 @@ def specify_triage_task(
         params.append(task_id)
         cur = conn.execute(
             f"UPDATE tasks SET {', '.join(sets)} "
-            f"WHERE id = ? AND status = 'triage'", tuple(params),        )
+            f"WHERE id = ? AND status = 'triage'", tuple(params),
+        )
         if cur.rowcount != 1:
             return False
         if changed_fields and author and author.strip():

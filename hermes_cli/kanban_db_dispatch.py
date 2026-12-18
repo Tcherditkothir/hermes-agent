@@ -1984,6 +1984,62 @@ def _dispatch_lane_task(
     # it by assigning a profile, and health telemetry suppresses "stuck" for it.
     profile_exists = _profile_exists_fn()
     if profile_exists is not None and not profile_exists(assignee):
+        # Fleet fix 2026-12-15 (t_041124c4): an assignee that is not a
+        # local profile may be (a) a fleet alias stored verbatim
+        # (``v1k1`` → ``default``) — heal it; (b) a real remote route
+        # (fleetd dispatches it) or a declared terminal lane — skip as
+        # before; (c) a mistake (archived / typo'd profile) — with
+        # ``kanban.block_unknown_assignee: true``, block it LOUDLY instead
+        # of letting it sit ``ready`` forever with zero error.
+        _disp_cfg = _kb._kanban_cfg_read()
+        _aliases, _external = _kb._fleet_assignee_maps(_disp_cfg)
+        _name = str(assignee or "").strip().lower()
+        _canonical = _aliases.get(_name)
+        if _canonical and _canonical != _name and profile_exists(_canonical):
+            if not dry_run:
+                try:
+                    with _kb.write_txn(conn):
+                        conn.execute(
+                            "UPDATE tasks SET assignee = ? WHERE id = ?",
+                            (_canonical, task_id),
+                        )
+                        _kb._append_event(
+                            conn, task_id, "assigned",
+                            {"assignee": _canonical, "source": "alias"},
+                        )
+                except Exception:
+                    _kb._log.debug(
+                        "kanban dispatch: alias heal failed for %s",
+                        task_id, exc_info=True,
+                    )
+            result.skipped_nonspawnable.append(task_id)
+            return False
+        _terminal = {
+            str(x).strip().lower()
+            for x in (_disp_cfg.get("terminal_lanes") or [])
+        }
+        if (
+            _disp_cfg.get("block_unknown_assignee")
+            and _name not in _external
+            and _name not in _terminal
+            and not dry_run
+        ):
+            _reason = (
+                f"assignee inconnu : {assignee!r} — aucun profil Hermes de "
+                f"ce nom et aucune route du registre flotte. Corriger : "
+                f"`hermes kanban assign {task_id} default` (ou un profil existant)."
+            )
+            try:
+                if _kb.block_task(conn, task_id, reason=_reason):
+                    _kb._log.warning(
+                        "kanban dispatch: blocked %s — %s", task_id, _reason
+                    )
+                    return False
+            except Exception:
+                _kb._log.debug(
+                    "kanban dispatch: unknown-assignee block failed for %s",
+                    task_id, exc_info=True,
+                )
         result.skipped_nonspawnable.append(task_id)
         # Per-task diagnostic so ``show``/``tail`` name the missing profile instead of leaving
         # the card in ``ready`` with zero board evidence (#122422). Unlike a respawn guard the
