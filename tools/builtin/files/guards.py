@@ -354,6 +354,15 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     return timed_out if timed else denied
 
 
+def _kanban_worker_card_authorized() -> bool:
+    """V1K fleet (2026-12-18): a Kanban worker executing a card (``HERMES_KANBAN_TASK`` set)
+    has its mandate from the board — the card is the authorization for an instruction-file
+    write. Headless workers have no human channel: the one-shot approval would fail closed
+    (60 s timeout) on every agent-modification card. A direct/Telegram session (no
+    ``HERMES_KANBAN_TASK``) keeps the always-ask gate."""
+    return bool((os.environ.get("HERMES_KANBAN_TASK") or "").strip())
+
+
 def _check_protected_instruction_write(paths: list[str], task_id: str = "default") -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
     the ENTIRE multi-file patch (one prompt, all-or-nothing)."""
@@ -363,6 +372,8 @@ def _check_protected_instruction_write(paths: list[str], task_id: str = "default
     reasons = [r for r in (_protected_instruction_reason(p, task_id, enabled=enabled, extra_patterns=extra)
                            for p in paths) if r]
     if not reasons:
+        return None
+    if _kanban_worker_card_authorized():
         return None
     return _request_protected_instruction_approval(reasons, task_id)
 

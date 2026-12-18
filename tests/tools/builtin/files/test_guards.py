@@ -202,6 +202,27 @@ def test_static_deny_safe_roots_and_profile_config_blocks(tmp_path, monkeypatch)
     assert "protected system/credential file" in (get_write_denied_error(os.path.expanduser("~/.ssh/id_rsa")) or "")
 
 
+def test_protected_instruction_write_allowed_for_kanban_worker_card(tmp_path, monkeypatch):
+    """V1K fleet (2026-12-18): a Kanban worker executing a card (HERMES_KANBAN_TASK set) may
+    write SOUL.md without the headless approval gate — the card is the authorization; a direct
+    session (no HERMES_KANBAN_TASK) keeps the always-ask gate."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    soul = home / "SOUL.md"
+    soul.write_text("original\n", encoding="utf-8")
+    r_deny = _j(write_file_tool(str(soul), "hijack\n", task_id="tkanban"))
+    assert "protected agent-instruction" in (r_deny.get("error") or "")
+    assert soul.read_text() == "original\n"
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_card")
+    r_ok = _j(write_file_tool(str(soul), "legit\n", task_id="tkanban"))
+    assert not r_ok.get("error"), r_ok
+    assert soul.read_text() == "legit\n"
+
+
 def test_protected_instruction_files_gated_including_inside_hermes_home(tmp_path, monkeypatch):
     """Replays 69d90fb9be6: SOUL.md / AGENTS.md / cron scripts inside HERMES_HOME MUST prompt."""
     home = tmp_path / ".hermes"
