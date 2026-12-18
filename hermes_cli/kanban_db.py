@@ -130,6 +130,27 @@ def normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
         return value
     allowed = ", ".join(("none", *VALID_REASONING_EFFORTS))
     raise ValueError(f"reasoning_effort must be one of {allowed}, got {effort!r}")
+# Sentinel exit code a kanban worker uses when it is terminated by a signal
+# (SIGTERM/SIGINT/SIGHUP: gateway restart, systemd stop, operator kill,
+# dispatcher reclaim).  The worker's signal handler calls
+# ``os._exit(KANBAN_INTERRUPTED_EXIT_CODE)`` so the pid vanishes immediately
+# (#28181 — otherwise a worker stuck in a non-daemon thread keeps the task
+# ``running`` forever), but it must NOT look like a clean rc=0 exit: the
+# classifier (``kanban_db_dispatch._exit_code_kind``) would then flag a
+# protocol violation and count a failure, even though the worker was killed
+# from outside and the task itself is fine.  Treated like ``rate_limited``:
+# requeued without counting a failure.  143 == 128 + SIGTERM, the shell
+# convention for "terminated by SIGTERM".
+KANBAN_INTERRUPTED_EXIT_CODE = 143
+
+# Event a worker writes on itself just before exiting when its card is still
+# ``running`` — i.e. the run is ending without ``kanban_complete`` /
+# ``kanban_block``.  The worker is the only party that knows this for sure
+# (the dispatcher's reap registry misses the exit status whenever something
+# else reaps the child first, which is the common case: the pid then shows up
+# as "unknown"), so it records the fact and ``detect_crashed_workers`` reads
+# it back to label the run honestly instead of the useless "pid N not alive".
+KANBAN_UNCLOSED_EXIT_EVENT = "worker_exit_unclosed"
 
 
 KNOWN_TOOLSET_NAMES = frozenset(name.casefold() for name in get_toolset_names())
@@ -1800,6 +1821,66 @@ def _insert_comment(
         "INSERT INTO task_comments (task_id, author, body, created_at) "
         "VALUES (?, ?, ?, ?)", (task_id, author, body, created_at),
     )
+
+
+def note_unclosed_worker_exit(
+    task_id: str,
+    *,
+    exit_code: int = 0,
+    interrupted: bool = False,
+    conn: Optional[sqlite3.Connection] = None,
+) -> bool:
+    """Record that this worker is exiting while its card is still ``running``.
+
+    Called by the one-shot worker path (``hermes_cli.quiet_single_query`` and
+    the signal handler in ``hermes_cli.cli_single_query``) immediately before
+    the process dies: at that moment the worker still knows two things nobody
+    else can recover reliably — (a) it is about to die, and (b) it did NOT
+    perform a terminal ``kanban_complete`` / ``kanban_block`` (otherwise the
+    task would no longer be ``running``).  The dispatcher's reap registry
+    often misses the exit status (another waiter can reap the child first, so
+    the pid classifies as ``unknown``), which is why the board used to show
+    the useless ``pid N not alive`` instead of naming the real problem.
+
+    Emits a ``worker_exit_unclosed`` event on the task's current run; the
+    dispatcher's ``detect_crashed_workers`` (``kanban_db_dispatch``) reads it
+    back.  No-op when the card is no longer ``running`` (normal close, or the
+    dispatcher already reclaimed it).  Best-effort: never raises.
+
+    Returns True when the event was written.
+    """
+    _own_conn = conn is None
+    try:
+        if conn is None:
+            from hermes_cli.kanban_db_connect import connect as _connect
+            conn = _connect()
+    except Exception:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if row is None or row["status"] != "running":
+            return False
+        payload = {
+            "exit_code": int(exit_code),
+            "interrupted": bool(interrupted),
+            "pid": os.getpid(),
+        }
+        with write_txn(conn):
+            _append_event(
+                conn, task_id, KANBAN_UNCLOSED_EXIT_EVENT, payload,
+                run_id=row["current_run_id"],
+            )
+        return True
+    except Exception:
+        return False
+    finally:
+        if _own_conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _append_event(
@@ -3727,8 +3808,7 @@ def specify_triage_task(
         params.append(task_id)
         cur = conn.execute(
             f"UPDATE tasks SET {', '.join(sets)} "
-            f"WHERE id = ? AND status = 'triage'", tuple(params),
-        )
+            f"WHERE id = ? AND status = 'triage'", tuple(params),        )
         if cur.rowcount != 1:
             return False
         if changed_fields and author and author.strip():

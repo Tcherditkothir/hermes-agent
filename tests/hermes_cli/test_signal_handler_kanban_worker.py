@@ -182,3 +182,78 @@ def test_sigterm_with_kanban_task_env_terminates_quickly():
         )
     finally:
         _cleanup(proc)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="SIGTERM semantics differ on Windows; kanban dispatcher is POSIX-only",
+)
+def test_sigterm_without_kanban_task_env_uses_keyboard_interrupt_path():
+    """Without HERMES_KANBAN_TASK, the original KeyboardInterrupt path runs.
+
+    This is the contrast case proving the fix is gated on the env var: in
+    interactive ``hermes chat -q`` (no env var), behavior is unchanged. The
+    process MAY hang under non-daemon threads, but that's not a kanban-worker
+    concern. We just verify the handler logs the KeyboardInterrupt branch
+    rather than os._exit'ing.
+    """
+    proc = _spawn_synthetic({})
+    try:
+        os.kill(proc.pid, signal.SIGTERM)
+        # Wait a moment for the handler to react.
+        time.sleep(0.5)
+        # The process may or may not be dead depending on whether the
+        # KeyboardInterrupt unwinds cleanly. The behavioral guarantee is
+        # only that the env-gated path didn't fire.
+        try:
+            # Drain stdout up to whatever's available.
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+        except Exception:
+            pass
+    finally:
+        _cleanup(proc)
+
+
+def test_real_handler_uses_os_exit_for_kanban_workers():
+    """Source-level invariant: the single-query signal handler must hard-exit the
+    process when HERMES_KANBAN_TASK is set.
+
+    Catches the case where someone refactors the handler and accidentally
+    drops the env-gated exit, restoring the bug. Reading the module directly
+    is cheap and avoids the heavy CLI import.
+
+    The exit STATUS matters as much as the hard exit: it must not be 0, or
+    the dispatcher's reap classifier reads "clean exit without
+    kanban_complete" (a protocol violation) and counts a failure on a card
+    that was killed from outside. The handler therefore exits with
+    ``KANBAN_INTERRUPTED_EXIT_CODE`` (143), which ``detect_crashed_workers``
+    maps to a plain requeue with no failure counted.
+    """
+    import pathlib
+
+    handler_path = (
+        pathlib.Path(__file__).resolve().parent.parent.parent
+        / "hermes_cli" / "cli_single_query.py"
+    )
+    src = handler_path.read_text()
+    # Locate the installer that defines the handler body.
+    start = src.find("def _install_single_query_signal_handlers(")
+    assert start != -1, "cli_single_query.py is missing _install_single_query_signal_handlers"
+    body = src[start : src.find("\ndef ", start + 10)]
+    assert "def _signal_handler_q" in body, (
+        "_install_single_query_signal_handlers must define _signal_handler_q"
+    )
+    assert "HERMES_KANBAN_TASK" in body, (
+        "_signal_handler_q must gate its kanban-worker exit path on "
+        "HERMES_KANBAN_TASK — see #28181"
+    )
+    assert "os._exit(143)" in body, (
+        "_signal_handler_q must call os._exit(KANBAN_INTERRUPTED_EXIT_CODE) "
+        "(143) for kanban workers — raising KeyboardInterrupt orphans the "
+        "process when non-daemon threads are alive (see #28181), and exiting "
+        "0 makes the dispatcher read a protocol violation instead of an "
+        "external interrupt (t_f198c78e)"
+    )

@@ -219,6 +219,8 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("clean_exit", 0)
     if code == _kb.KANBAN_RATE_LIMIT_EXIT_CODE:
         return ("rate_limited", code)
+    if code == _kb.KANBAN_INTERRUPTED_EXIT_CODE:
+        return ("interrupted", code)
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
     return ("nonzero_exit", code)
@@ -1016,6 +1018,9 @@ class _DeadWorker:
     event_payload: dict
     protocol_violation: bool = False
     rate_limited: bool = False
+    # Signal-interrupted requeue (gateway restart, systemd stop, operator
+    # kill, dispatcher reclaim): a clean release, not a task failure.
+    interrupted: bool = False
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
@@ -1024,12 +1029,16 @@ class _DeadWorker:
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
         # doesn't show a phantom crash for a quota wall.
+        if self.interrupted:
+            # A signal-interrupted requeue is recorded as ``interrupted`` so
+            # board history doesn't show a phantom crash for an external stop.
+            return "interrupted"
         return "rate_limited" if self.rate_limited else "crashed"
 
 
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
-    board: Optional[str] = None,
+    board: Optional[str] = None, unclosed: Optional[dict] = None,
 ) -> _DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
@@ -1037,8 +1046,11 @@ def _classify_dead_worker(
     in the event payload, appended to the error text) so the board and the retry
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
     """
-    dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
-    if task_id and not dead.rate_limited:
+    dead = _classify_dead_worker_exit(
+        pid, claimer, exit_code, task_id=task_id, board=board, unclosed=unclosed,
+    )
+    if task_id and not (dead.rate_limited or dead.interrupted):
+        # An externally-stopped worker needs no "why" appended to its death.
         worker_output = _worker_final_output(task_id, board=board)
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
@@ -1053,6 +1065,7 @@ def _classify_dead_worker_exit(
     *,
     task_id: Optional[str] = None,
     board: Optional[str] = None,
+    unclosed: Optional[dict] = None,
 ) -> _DeadWorker:
     """Exit status -> reclaim bookkeeping, before the worker's own words are folded in.
 
@@ -1070,7 +1083,21 @@ def _classify_dead_worker_exit(
         logged = _worker_log_exit_code(task_id, board=board)
         if logged is not None:
             kind, code = _exit_code_kind(logged)
-    if kind == "clean_exit":
+    # The worker's own dying words (``worker_exit_unclosed`` event, written by
+    # ``note_unclosed_worker_exit``) beat the reap registry: the registry loses
+    # the exit status whenever a foreign reaper gets to the child first — the
+    # common case, in which the pid classifies as "unknown" and the board used
+    # to show the useless "pid N not alive".
+    unclosed = unclosed or None
+    if (unclosed and unclosed.get("interrupted")) and kind in (
+        "unknown", "clean_exit", "interrupted",
+    ):
+        # The worker told us it died on a signal — believe it (t_f198c78e).
+        kind, code = "interrupted", _kb.KANBAN_INTERRUPTED_EXIT_CODE
+    if kind == "clean_exit" or (kind == "unknown" and unclosed):
+        # rc=0 while still ``running`` (or the exit status was lost to a
+        # foreign reaper, but the worker told us on its way out that it was
+        # leaving without a terminal transition).
         # rc=0 while still ``running``: usually the work succeeded and only the
         # paperwork was skipped; the corrective sentence reaches the retry
         # worker via ``build_worker_context``.
@@ -1079,8 +1106,26 @@ def _classify_dead_worker_exit(
             # ``protocol_violation`` is the durable marker for
             # _protocol_violation_streak: _end_run copies this payload into the
             # run metadata.
-            {"pid": pid, "claimer": claimer, "exit_code": code, "protocol_violation": True},
+            {"pid": pid, "claimer": claimer, "exit_code": code,
+             "protocol_violation": True, "self_reported": bool(unclosed)},
             protocol_violation=True,
+        )
+    if kind == "interrupted":
+        # Worker was killed by a signal (gateway restart, systemd stop,
+        # operator kill, dispatcher reclaim).  It exits with
+        # ``KANBAN_INTERRUPTED_EXIT_CODE`` instead of 0 precisely so this does
+        # not read as a protocol violation: nothing is wrong with the task, it
+        # was simply stopped from outside.  Requeue without counting a
+        # failure, and without stamping ``last_failure_error`` (no
+        # respawn-guard cooldown — the next tick can retry immediately).
+        return _DeadWorker(
+            kind, code,
+            f"pid {pid} interrupted by a signal (gateway restart / reclaim) "
+            "— requeued without counting a failure",
+            "interrupted",
+            {"pid": pid, "claimer": claimer, "exit_code": code,
+             "self_reported": bool(unclosed)},
+            interrupted=True,
         )
     if kind == "rate_limited":
         # Quota wall — NOT a task failure. Release to the source phase and do
@@ -1117,12 +1162,43 @@ def _classify_dead_worker_exit(
     return _DeadWorker(kind, code, error_text, "crashed", event_payload)
 
 
+def _unclosed_exit_event(
+    conn: sqlite3.Connection, task_id: str, run_id: Optional[int],
+) -> Optional[dict]:
+    """The worker's last ``worker_exit_unclosed`` event on *run_id*, or None.
+
+    Written by the worker itself (``kanban_db.note_unclosed_worker_exit``) in
+    the instants before a run ends without a terminal board transition: the
+    worker is the only party that knows both facts at once, so the sweep
+    believes it over the (often blind) reap registry.
+    """
+    if run_id is None:
+        return None
+    try:
+        evt = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
+            "AND kind = ? ORDER BY id DESC LIMIT 1",
+            (task_id, int(run_id), _kb.KANBAN_UNCLOSED_EXIT_EVENT),
+        ).fetchone()
+    except Exception:
+        return None
+    if evt is None:
+        return None
+    try:
+        return _kb._json_dict(evt["payload"]) or {}
+    except Exception:
+        return {}
+
+
 @dataclass
 class _CrashSweep:
     """Everything ``detect_crashed_workers`` collects inside its reclaim txn."""
 
     crashed: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
+    # Signal-interrupted requeues (gateway restart, reclaim): requeued without
+    # a failure count, so they must not surface as crashes either.
+    interrupted: list[str] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
@@ -1136,8 +1212,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
-            "FROM tasks "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, "
+            "current_run_id FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
@@ -1161,7 +1237,11 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            unclosed = _unclosed_exit_event(conn, row["id"], row["current_run_id"])
+            dead = _classify_dead_worker(
+                pid, row["claim_lock"], exit_code, task_id=row["id"], board=board,
+                unclosed=unclosed,
+            )
             apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
@@ -1203,6 +1283,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
+            elif dead.interrupted:
+                sweep.interrupted.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
@@ -1298,6 +1380,12 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     violation-only retry budget; ``KANBAN_RATE_LIMIT_EXIT_CODE`` is a quota
     wall, released WITHOUT counting a failure and surfaced via the
     ``_last_rate_limited`` attribute (the return stays crashed-only).
+    ``KANBAN_INTERRUPTED_EXIT_CODE`` (143, or a worker's own dying-word event
+    recorded by ``note_unclosed_worker_exit``) is an external stop
+    (gateway restart, systemd stop, reclaim): plain requeue, no failure
+    counted, surfaced via ``_last_interrupted``. The worker's own
+    ``worker_exit_unclosed`` event also turns a blind "unknown" exit into an
+    honest protocol-violation label instead of ``pid N not alive``.
     """
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
@@ -1307,6 +1395,10 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     # requeues did NOT count a failure and are NOT crashes.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    # Same side-channel for signal-interrupted requeues (gateway restart,
+    # reclaim): requeued without a failure count, so they must not surface as
+    # crashes in the dispatch telemetry either.
+    detect_crashed_workers._last_interrupted = sweep.interrupted  # type: ignore[attr-defined]
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):

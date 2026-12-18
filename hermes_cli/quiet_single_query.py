@@ -33,6 +33,19 @@ KANBAN_WORKER_EXIT_TRAILER = "[kanban-worker-exit] rc="
 def exit_single_query(code: int) -> None:
     """``sys.exit(code)`` for a one-shot turn; a Kanban worker first writes the exit trailer to its log."""
     if os.environ.get("HERMES_KANBAN_TASK"):
+        # (t_f198c78e port) The worker knows, right before dying, that its card
+        # is still ``running`` — this run is ending WITHOUT the terminal
+        # ``kanban_complete`` / ``kanban_block``. Record that on the task so
+        # the dispatcher can label the run honestly ("exited without closing")
+        # instead of the useless "pid N not alive" when a foreign reaper loses
+        # the exit status, and so the retry worker gets a reminder.
+        # Best-effort: never raises, never delays the exit path.
+        with contextlib.suppress(Exception):
+            from hermes_cli import kanban_db as _kb_mod
+            _kb_mod.note_unclosed_worker_exit(
+                os.environ["HERMES_KANBAN_TASK"], exit_code=int(code),
+                interrupted=False,
+            )
         with contextlib.suppress(Exception):
             # stderr: stdout may be the ``--stream-json`` record stream, and the worker log
             # captures both streams.

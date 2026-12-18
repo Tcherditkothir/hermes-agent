@@ -445,7 +445,14 @@ def _install_single_query_signal_handlers(cli):
         with suppress(Exception):
             from terminal_backends.environment_foreground import kill_live_foreground_processes
             kill_live_foreground_processes(now=True)
-        os._exit(0)
+        # (t_f198c78e port) Exit with the "interrupted" sentinel, NOT 0: the
+        # dispatcher's reap classifier maps 0 to a protocol violation (worker
+        # exited without kanban_complete) and counts a failure on a task that
+        # was perfectly fine, whereas this worker was killed from outside
+        # (gateway restart, systemd stop, reclaim) and its task deserves a
+        # plain requeue with no failure counted. See
+        # hermes_cli.kanban_db.KANBAN_INTERRUPTED_EXIT_CODE.
+        os._exit(143)
 
     def _signal_handler_q(signum, frame):
         logger.debug("Received signal %s in single-query mode", signum)
@@ -464,6 +471,29 @@ def _install_single_query_signal_handlers(cli):
         # against any rare blocking-I/O case (the reporter measured flush in <1ms; the alarm is a failsafe,
         # not the common path).
         if os.environ.get("HERMES_KANBAN_TASK"):
+            # (t_f198c78e port) Tell the board we were killed from outside,
+            # before we vanish. The exit STATUS alone is not reliable: whoever
+            # reaps our child entry may do it before the dispatcher's own
+            # reap, and then the dispatcher classifies us as "pid N not
+            # alive" (unknown kind) and counts a fatal failure on a task that
+            # is perfectly fine. The self-report (``worker_exit_unclosed``)
+            # plus the exit trailer (so a per-tick dispatcher that cannot
+            # waitpid also sees the sentinel code) make the requeue honest.
+            with suppress(Exception):
+                from hermes_cli import kanban_db as _kb_mod
+                _kb_mod.note_unclosed_worker_exit(
+                    os.environ.get("HERMES_KANBAN_TASK", ""),
+                    exit_code=_kb_mod.KANBAN_INTERRUPTED_EXIT_CODE,
+                    interrupted=True,
+                )
+            with suppress(Exception):
+                from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+                from hermes_cli import kanban_db as _kb_mod
+                print(
+                    f"\n{KANBAN_WORKER_EXIT_TRAILER}"
+                    f"{_kb_mod.KANBAN_INTERRUPTED_EXIT_CODE}",
+                    file=sys.stderr, flush=True,
+                )
             with suppress(Exception):
                 if hasattr(_signal, "SIGALRM"):
                     _signal.signal(_signal.SIGALRM, _kill_foreground_and_exit)
