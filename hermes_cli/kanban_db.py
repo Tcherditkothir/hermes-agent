@@ -1056,13 +1056,61 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
 
 
 def _kanban_cfg_read() -> dict:
-    """Best-effort read of the active profile's ``kanban`` config section."""
+    """Best-effort read of the ``kanban`` config section.
+
+    The assignee-resolution keys (``assignee_aliases``, ``fleet_registry``,
+    ``strict_assignee``, ``block_unknown_assignee``) are MACHINE-level and
+    live in the root config (``~/.hermes/config.yaml``).  An agent running
+    under its own HERMES_HOME (a worker, or any sibling profile's CLI) must
+    understand the same aliases — e.g. ``v1k1`` → ``default`` on the Pi —
+    so the root section is inherited key by key, the active profile's own
+    ``kanban`` section overriding it.
+    """
+    active: dict = {}
     try:
         from hermes_cli.config import load_config
         cfg = load_config()
-        return cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+        section = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+        if isinstance(section, dict):
+            active = section
     except Exception:
-        return {}
+        active = {}
+    root: dict = {}
+    try:
+        import yaml
+
+        root_path = Path.home() / ".hermes" / "config.yaml"
+        if root_path.is_file():
+            data = yaml.safe_load(root_path.read_text(encoding="utf-8")) or {}
+            if isinstance(data, dict) and isinstance(data.get("kanban"), dict):
+                root = data["kanban"]
+    except Exception:
+        root = {}
+    merged = dict(root)
+    merged.update(active)
+    return merged
+
+
+def _local_machine_name() -> str:
+    """Name of THIS node in the fleet registry (``v1k1`` on the Pi)."""
+    env = (os.environ.get("FLEET_MACHINE") or "").strip().lower()
+    if env:
+        return env
+    try:
+        cands = (
+            Path.home() / "v1k1" / "config" / "credentials" / "fleet-mqtt.env",
+            Path.home() / ".fleetd" / "fleet-mqtt.env",
+        )
+        for cand in cands:
+            if not cand.is_file():
+                continue
+            for line in cand.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("FLEET_MACHINE="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'").lower()
+    except Exception:
+        pass
+    return ""
 
 
 def _fleet_assignee_maps(
@@ -1101,19 +1149,31 @@ def _fleet_assignee_maps(
             if path.is_file():
                 data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
                 if isinstance(data, dict):
-                    mother = str((data.get("broker") or {}).get("machine") or "").strip()
+                    mother = str((data.get("broker") or {}).get("machine") or "").strip().lower()
+                    local = _local_machine_name()
+                    # Local aliases only mean something on the node they point
+                    # to.  On a remote node (`bigb`, `c1p0`…), a Pi alias like
+                    # `v1k1` must stay AS-IS so fleetd routes the card to the
+                    # Pi's own `default` — resolving it to a LOCAL `default`
+                    # would run the work on the wrong machine's root profile.
+                    on_mother_node = (not local) or (local == mother) or (not mother)
                     for alias, profile in (data.get("aliases_pi") or {}).items():
-                        if alias and profile:
-                            aliases.setdefault(
-                                str(alias).strip().lower(),
-                                str(profile).strip().lower(),
-                            )
+                        if not alias or not profile:
+                            continue
+                        key = str(alias).strip().lower()
+                        if on_mother_node:
+                            aliases.setdefault(key, str(profile).strip().lower())
+                        else:
+                            external.add(key)
                     for alias, route in (data.get("agents") or {}).items():
                         if not alias or not isinstance(route, dict):
                             continue
-                        machine = str(route.get("machine") or "").strip()
+                        machine = str(route.get("machine") or "").strip().lower()
                         profile = str(route.get("profile") or alias).strip().lower()
-                        if mother and machine == mother:
+                        is_local = (
+                            machine == local if local else (bool(mother) and machine == mother)
+                        )
+                        if is_local:
                             aliases.setdefault(str(alias).strip().lower(), profile)
                         else:
                             external.add(str(alias).strip().lower())
@@ -4240,10 +4300,34 @@ def known_assignees(conn: sqlite3.Connection) -> list[dict]:
     assignee, so a fresh profile appears in pickers before it has a task."""
     on_disk = set(list_profiles_on_disk())
     counts = _counts_by_assignee(conn)
-    return [
-        {"name": name, "on_disk": name in on_disk, "counts": counts.get(name, {})}
-        for name in sorted(on_disk | set(counts))
-    ]
+    # Fold alias names (e.g. `v1k1`) into the canonical profile they resolve
+    # to, so `hermes kanban assignees` never advertises a phantom name as a
+    # usable assignee — one row per real assignee, aliases listed beside it.
+    try:
+        aliases, _external = _fleet_assignee_maps()
+    except Exception:
+        aliases = {}
+    folded: dict[str, dict[str, int]] = {}
+    alias_of: dict[str, list[str]] = {}
+    for name, by_status in counts.items():
+        canonical = aliases.get(str(name).strip().lower(), name)
+        if canonical != name:
+            alias_of.setdefault(canonical, []).append(name)
+        target = folded.setdefault(canonical, {})
+        for status, n in by_status.items():
+            target[status] = target.get(status, 0) + int(n)
+    names = sorted(on_disk | set(folded.keys()))
+    out: list[dict] = []
+    for name in names:
+        entry = {
+            "name": name,
+            "on_disk": name in on_disk,
+            "counts": folded.get(name, {}),
+        }
+        if alias_of.get(name):
+            entry["aliases"] = sorted(alias_of[name])
+        out.append(entry)
+    return out
 
 
 # --- Runs (attempt history on a task) ---

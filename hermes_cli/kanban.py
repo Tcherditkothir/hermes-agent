@@ -328,7 +328,10 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
     print(f"{'NAME':20s}  {'ON DISK':8s}  COUNTS")
     for entry in data:
         on_disk = "yes" if entry["on_disk"] else "no"
-        print(f"{entry['name']:20s}  {on_disk:8s}  {_fmt_counts(entry['counts'] or {}, '(idle)')}")
+        alias_str = ""
+        if entry.get("aliases"):
+            alias_str = "  (alias: " + ", ".join(entry["aliases"]) + ")"
+        print(f"{entry['name']:20s}  {on_disk:8s}  {_fmt_counts(entry['counts'] or {}, '(idle)')}{alias_str}")
     return 0
 
 
