@@ -232,23 +232,37 @@ def check_systemd_timing_alignment(
 
 
 def _systemd_timeout_stop_us(unit_name: str) -> Optional[int]:
-    """``TimeoutStopUSec`` of ``unit_name`` in microseconds; ``--user`` first (hermes' usual)."""
+    """``TimeoutStopUSec`` of ``unit_name`` in microseconds; ``--user`` first (hermes' usual).
+
+    A scope that does not load the unit is skipped: ``systemctl --user show`` answers
+    ``LoadState=not-found`` + the compiled 90s default for a SYSTEM unit, which used to be
+    compared against drain_timeout and logged as a stale unit (fork issue #1). Only a scope
+    reporting ``LoadState=loaded`` with a non-empty ``FragmentPath`` is trusted.
+    """
     for flag in (["--user"], []):
         try:
             result = subprocess.run(
-                ["systemctl", *flag, "show", unit_name, "--property=TimeoutStopUSec"],
+                ["systemctl", *flag, "show", unit_name,
+                 "--property=LoadState", "--property=FragmentPath", "--property=TimeoutStopUSec"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2.0,
                 check=False,
             )
         except (subprocess.TimeoutExpired, OSError):
             continue
-        # Output: "TimeoutStopUSec=1min 30s" or "TimeoutStopUSec=90000000"
-        for line in result.stdout.splitlines() if result.returncode == 0 else ():
-            if line.startswith("TimeoutStopUSec="):
-                value = line.split("=", 1)[1].strip()
-                timeout_us = int(value) if value.isdigit() else parse_systemd_duration_to_us(value)
-                if timeout_us is not None:
-                    return timeout_us
+        if result.returncode != 0:
+            continue
+        props: dict[str, str] = {}
+        for line in result.stdout.splitlines():
+            if "=" in line:
+                key, val = line.split("=", 1)
+                props[key.strip()] = val.strip()
+        if props.get("LoadState") != "loaded" or not props.get("FragmentPath"):
+            continue
+        value = props.get("TimeoutStopUSec", "")
+        if value:
+            timeout_us = int(value) if value.isdigit() else parse_systemd_duration_to_us(value)
+            if timeout_us is not None:
+                return timeout_us
     return None
 
 

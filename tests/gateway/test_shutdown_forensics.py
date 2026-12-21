@@ -179,3 +179,56 @@ class TestParseSystemdDuration:
 # ---------------------------------------------------------------------------
 # check_systemd_timing_alignment
 # ---------------------------------------------------------------------------
+
+class TestSystemdTimeoutStopScope:
+    """Fork issue #1: a system unit must not be judged on the --user scope's not-found answer."""
+
+    _USER_NOT_FOUND = "TimeoutStopUSec=1min 30s\nLoadState=not-found\nFragmentPath=\n"
+    _SYSTEM_210 = (
+        "TimeoutStopUSec=3min 30s\nLoadState=loaded\n"
+        "FragmentPath=/etc/systemd/system/hermes-gateway.service\n"
+    )
+
+    def _fake_run(self, calls):
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            out = self._USER_NOT_FOUND if "--user" in cmd else self._SYSTEM_210
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        return fake_run
+
+    def test_user_scope_not_found_falls_back_to_system_scope(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(sf.subprocess, "run", self._fake_run(calls))
+        assert sf._systemd_timeout_stop_us("hermes-gateway.service") == 210 * 1_000_000
+        assert any("--user" in c for c in calls) and any("--user" not in c for c in calls)
+
+    def test_loaded_user_unit_is_still_used(self, monkeypatch):
+        monkeypatch.setattr(
+            sf.subprocess, "run",
+            lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 0,
+                stdout="TimeoutStopUSec=4min 30s\nLoadState=loaded\n"
+                       "FragmentPath=/home/lex/.config/systemd/user/hermes-gateway.service\n",
+                stderr=""),
+        )
+        assert sf._systemd_timeout_stop_us("hermes-gateway.service") == 270 * 1_000_000
+
+    def test_system_unit_not_flagged_as_mismatch(self, monkeypatch):
+        import builtins
+        import io
+
+        monkeypatch.setattr(sf.subprocess, "run", self._fake_run([]))
+        monkeypatch.setenv("INVOCATION_ID", "test-invocation")
+        real_open = builtins.open
+
+        def fake_open(path, *args, **kwargs):
+            if str(path) == "/proc/self/cgroup":
+                return io.StringIO("0::/system.slice/hermes-gateway.service\n")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", fake_open)
+        result = sf.check_systemd_timing_alignment(drain_timeout=180, cron_drain_timeout=30)
+        assert result is not None
+        assert result["unit"] == "hermes-gateway.service"
+        assert result["timeout_stop_sec"] == 210.0
+        assert result["mismatch"] is False
