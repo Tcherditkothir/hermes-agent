@@ -776,6 +776,59 @@ def test_create_happy_path(worker_env):
         conn.close()
 
 
+def test_worker_create_identical_retry_is_idempotent(worker_env):
+    """A worker retrying kanban_create (same parent/assignee/title/brief/scope) gets
+    the same child card back instead of minting a duplicate (cmd #42/#45: 4 cards
+    for one delegation). A changed brief is still a new card."""
+    from tools import kanban_tools as kt
+
+    args = {
+        "title": "Série d'exercices — Victor [cmd #45]",
+        "assignee": "v1k2-11-6e-annee",
+        "body": "brief intégral",
+        "parents": [worker_env],
+    }
+    first = json.loads(kt._handle_create(args))
+    again = json.loads(kt._handle_create({**args, "skills": ["production-serie-tutorat"]}))
+    other = json.loads(kt._handle_create({**args, "body": "un autre brief"}))
+
+    assert first["ok"] and again["ok"] and other["ok"]
+    assert again["task_id"] == first["task_id"]
+    assert other["task_id"] != first["task_id"]
+
+
+def test_block_without_task_id_refused_after_delegation(worker_env):
+    """After kanban_create in the same run, a bare kanban_block must not silently
+    block the worker's OWN card (cmd #42: parent blocked, run terminal, stale-run
+    completion failures, gated child stranded). Explicit task_id still works."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    created = json.loads(kt._handle_create({
+        "title": "Série d'exercices — Victor [cmd #42]",
+        "assignee": "v1k2-11-6e-annee",
+        "parents": [worker_env],
+    }))
+    assert created["ok"] is True
+    child = created["task_id"]
+
+    refused = json.loads(kt._handle_block({"reason": "doublon — à ignorer", "kind": "needs_input"}))
+    assert "error" in refused, refused
+    assert "task_id" in refused["error"] and child in refused["error"]
+
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker_env).status == "running"
+        assert kb.get_task(conn, child).status == "todo"
+
+    # Explicitly naming its own card is a deliberate block and still allowed.
+    allowed = json.loads(kt._handle_block({
+        "task_id": worker_env, "reason": "question à Lex", "kind": "needs_input"}))
+    assert allowed["ok"] is True
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker_env).status == "blocked"
+
+
 @pytest.mark.parametrize("explicit", [{"workspace_kind": "scratch"}, {"project": ""}])
 @pytest.mark.parametrize("target_scoped", [False, True])
 def test_create_explicit_scratch_ignores_ambient_board_project(

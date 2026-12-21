@@ -839,6 +839,7 @@ def _handle_complete(args: dict, **kw) -> str:
 @_kanban_handler("kanban_block")
 def _handle_block(args: dict, **kw) -> str:
     """Transition the task to blocked with a reason a human will read."""
+    explicit_task_id = bool(str(args.get("task_id") or "").strip())
     tid = _worker_guard("kanban_block", args)
     reason = _redact(
         _require_text(args, "reason", "reason is required — explain what input you need"))
@@ -857,6 +858,19 @@ def _handle_block(args: dict, **kw) -> str:
         # worker cannot resolve itself; `capability` and `transient` (or an unset kind) route back through
         # kanban_complete, which the judge now gates.
         task = kb.get_task(conn, tid)
+        if not explicit_task_id and owned_kanban_task():
+            # A worker that already delegated work here and then calls kanban_block
+            # without task_id is usually trying to flag a duplicate/other card; the
+            # implicit env default would block ITS OWN card and end the run as
+            # blocked, making kanban_complete impossible ("stale run") and leaving
+            # the gated child without its parent (vécu 2026-12-19, commande #42).
+            children = _worker_created_children_in_run(kb, conn, tid)
+            _check(not children,
+                   "kanban_block refused: task_id was omitted after this run delegated work "
+                   f"(child card(s): {', '.join(children)}). An implicit task_id would block your "
+                   f"own card {tid} while your child is still gated. Pass task_id={tid} explicitly "
+                   "if you really mean to block your own card, or use kanban_comment to flag "
+                   "another card (a worker cannot block other cards). Nothing changed.")
         _check(not (task and task.goal_mode and kind not in _GOAL_MODE_BLOCK_ALLOWED_KINDS),
                f"goal_mode tasks can only block with kind in "
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
@@ -1123,6 +1137,57 @@ def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
         return session_id if state.sessions.get(session_id) else None
 
 
+def _worker_created_children_in_run(kb, conn, tid: str) -> list[str]:
+    """Child task ids this dispatcher worker created during its current run.
+
+    ``tasks`` has no ``creator_task_id`` column: provenance lives in the ``created``
+    event payload (``creator_task_id``). Only children created at/after the current
+    run's ``started_at`` count, so a retry does not inherit a prior run's delegation.
+    """
+    run_id = _worker_run_id(tid)
+    if run_id is None:
+        return []
+    row = conn.execute("SELECT started_at FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+    if row is None:
+        return []
+    started_at = row[0]
+    rows = conn.execute(
+        "SELECT e.task_id FROM task_events e JOIN tasks t ON t.id = e.task_id "
+        "WHERE e.kind = 'created' "
+        "AND json_extract(e.payload, '$.creator_task_id') = ? "
+        "AND e.created_at >= ? AND t.status != 'archived' "
+        "ORDER BY e.created_at LIMIT 5",
+        (tid, started_at),
+    ).fetchall()
+    return [str(r[0]) for r in rows]
+
+
+def _worker_child_idempotency_key(self_tid: str, *, title: str, assignee: str, body: Any,
+                                  parents: Any, workspace_kind: Any, workspace_path: Any,
+                                  project_id: Any, triage: bool) -> str:
+    """Deterministic retry key for a worker-created child when the caller passed none.
+
+    A dispatcher worker retrying ``kanban_create`` (same parent, assignee, title, brief,
+    scope) must hit the same card instead of minting a duplicate. Semantics-changing
+    arguments (body, parents, workspace/project, triage) are part of the signature;
+    execution hints (skills/goal_mode/priority) are not, so a retry padded with hints
+    still dedupes onto the original call.
+    """
+    import hashlib
+    payload = json.dumps({
+        "creator": self_tid,
+        "title": str(title).strip(),
+        "assignee": str(assignee),
+        "body": _redact_opt(body) if body else "",
+        "parents": sorted(str(p) for p in parents),
+        "workspace_kind": None if workspace_kind is None else str(workspace_kind),
+        "workspace_path": None if workspace_path is None else str(workspace_path),
+        "project_id": None if project_id is None else str(project_id),
+        "triage": bool(triage),
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return "worker-child:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
 @_kanban_handler("kanban_create")
 def _handle_create(args: dict, **kw) -> str:
     """Create a (child) task; orchestrator workers use this to fan out."""
@@ -1167,6 +1232,12 @@ def _handle_create(args: dict, **kw) -> str:
             if (workspace_kind is None and workspace_path is None) or same_dir_workspace(
                     workspace_kind, workspace_path, self_task.workspace_kind, self_task.workspace_path):
                 project_id, project_source_task_id = self_task.project_id, self_task.id
+        idempotency_key = args.get("idempotency_key")
+        if not idempotency_key and self_tid:
+            idempotency_key = _worker_child_idempotency_key(
+                self_tid, title=title, assignee=str(assignee), body=args.get("body"),
+                parents=parents, workspace_kind=workspace_kind, workspace_path=workspace_path,
+                project_id=project_id, triage=triage)
         new_tid = kb.create_task(
             conn, title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),
             assignee=str(assignee),
@@ -1178,7 +1249,7 @@ def _handle_create(args: dict, **kw) -> str:
             board=args.get("board"),
             project_source_task_id=project_source_task_id, triage=triage,
             creator_task_id=self_tid,
-            idempotency_key=args.get("idempotency_key"),
+            idempotency_key=idempotency_key,
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
             model_override=model_override, provider_override=provider_override,
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
