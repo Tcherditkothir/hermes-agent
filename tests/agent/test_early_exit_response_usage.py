@@ -23,7 +23,11 @@ def _usage(completion=5):
 
 def _reply(i, step):
     msg, finish, usage = {"role": "assistant", "content": "Done."}, "stop", _usage()
-    if step in ("cut", "cutbig", "missing"):
+    if step == "barestop":
+        # Usage-less stop (shape ajoutée upstream dans 4c1c321b438 ; utilisée par
+        # tests/agent/test_redirect_crossed_usage.py, porté de 6abadf242e9).
+        usage = None
+    elif step in ("cut", "cutbig", "missing"):
         finish = "length"
         msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_a", "type": "function", "function": {
             "name": "read_file", "arguments": _CUT_ARGS}}]}
