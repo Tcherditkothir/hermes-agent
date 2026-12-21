@@ -194,3 +194,91 @@ def test_gateway_tick_seam_raises_the_review_instead_of_exiting(home, monkeypatc
     with pytest.raises(RepinConsentRequired):
         plugins_auto_update.apply_unattended("wide")
     assert calls == [("wide", "wide", False, True)]
+
+
+def test_catalog_tree_cache_lives_in_the_root_home_and_rejects_a_changed_tree(tmp_path, monkeypatch):
+    """A catalog re-pin is the same tree for every profile home of one install: the prepared
+    (cloned + scanned) tree is cached under the ROOT home — never a profile's own cache — and a
+    copy is only reused while pin, repo, subdir, scanner version, reviewed findings and the tree
+    digest all still match."""
+    from hermes_cli import plugins_transaction as pt
+    from hermes_cli.plugin_catalog import PluginCatalogEntry
+
+    root = tmp_path / "hermes-root"
+    profile = root / "profiles" / "p1"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))  # a profile-scoped caller shares the root cache
+
+    entry = PluginCatalogEntry(name="cat-plug", repo="https://example.invalid/r", sha="a" * 40,
+                               description="d", maintainer="m")
+    staged = tmp_path / "staged"
+    (staged / "sub").mkdir(parents=True)
+    (staged / "plugin.yaml").write_text("name: cat-plug\nversion: 1.0.0\n", encoding="utf-8")
+    (staged / "sub" / "x.py").write_text("print(1)\n", encoding="utf-8")
+
+    pt.store_catalog_tree(entry, entry.repo, "sub", staged, ["Security scan: REVIEWED x"])
+    assert (root / "cache" / "plugin-catalog-trees" / f"cat-plug-{entry.sha[:12]}" / "tree").is_dir()
+    assert not (profile / "cache" / "plugin-catalog-trees").exists()
+
+    tree, notes = pt.cached_catalog_tree(entry, entry.repo, "sub")
+    assert tree.is_dir() and notes == ["Security scan: REVIEWED x"]
+    assert pt.cached_catalog_tree(entry, entry.repo, None) is None               # another subdir
+    assert pt.cached_catalog_tree(entry, entry.repo + "/other", "sub") is None   # another repo
+    moved = PluginCatalogEntry(name="cat-plug", repo=entry.repo, sha="b" * 40, description="d", maintainer="m")
+    assert pt.cached_catalog_tree(moved, entry.repo, "sub") is None              # another pin
+
+    (tree / "sub" / "x.py").write_text("print(2)\n", encoding="utf-8")           # tampered tree
+    assert pt.cached_catalog_tree(entry, entry.repo, "sub") is None
+
+
+def test_catalog_re_pin_mirrors_a_prepared_tree_instead_of_cloning_and_scanning_again(home, monkeypatch, tmp_path):
+    """The second profile home re-pinning to the same catalog pin copies the tree another home
+    already cloned AND scanned: no clone, no scan — a multiplexed gateway's catch-up stops paying
+    them ~60× per pin."""
+    import shutil
+
+    from hermes_cli import plugin_catalog, plugins_transaction as pt
+    from hermes_cli import plugins_cmd as pc
+    from hermes_cli.plugin_catalog import PluginCatalogEntry
+
+    monkeypatch.setattr(plugin_catalog, "fetch_live_catalog", lambda **kwargs: None)
+    entry = PluginCatalogEntry(name="mirror-plug", repo="https://example.invalid/r", sha="a" * 40,
+                               description="d", maintainer="m")
+    monkeypatch.setattr(plugin_catalog, "load_catalog", lambda catalog_dir=None: [entry])
+    monkeypatch.setattr(plugin_catalog, "load_removed_list", lambda catalog_dir=None: [])
+    monkeypatch.setattr(pc, "_scan_on_install_enabled", lambda: False)
+
+    target = home / "plugins" / "mirror-plug"
+    target.mkdir(parents=True)
+    (target / "plugin.yaml").write_text("name: mirror-plug\nversion: 1.0.0\n", encoding="utf-8")
+    (target / "__init__.py").write_text("VERSION = '1'\n", encoding="utf-8")
+    (home / "plugins" / ".install-metadata.json").write_text(json.dumps({"mirror-plug": {
+        "catalog": {"name": "mirror-plug", "pin": "b" * 40, "sha": "b" * 40, "repo": entry.repo},
+        "pinned": True, "revision": "b" * 40, "source": entry.repo}}), encoding="utf-8")
+
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    (prepared / "plugin.yaml").write_text("name: mirror-plug\nversion: 2.0.0\n", encoding="utf-8")
+    (prepared / "__init__.py").write_text("VERSION = '2'\n", encoding="utf-8")
+    pt.store_catalog_tree(entry, entry.repo, None, prepared, [])
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("a prepared catalog pin must not be cloned or scanned again")
+
+    monkeypatch.setattr(pc, "_clone_plugin_repo", unexpected)
+    monkeypatch.setattr(pc, "_scan_merged_tree", unexpected)
+    published = {}
+
+    def fake_publish(staged, new_target, old_metadata, new_metadata, **kwargs):
+        published["staged"] = staged
+        shutil.rmtree(new_target, ignore_errors=True)
+        shutil.move(str(staged), str(new_target))
+        (home / "plugins" / ".install-metadata.json").write_text(json.dumps(new_metadata), encoding="utf-8")
+
+    monkeypatch.setattr(pt, "publish_plugin", fake_publish)
+    pt.update_plugin(target, catalog_entry=entry, interactive=False)
+
+    assert published["staged"].name == "plugin"
+    assert (target / "__init__.py").read_text(encoding="utf-8") == "VERSION = '2'\n"
+    record = json.loads((home / "plugins" / ".install-metadata.json").read_text(encoding="utf-8"))["mirror-plug"]
+    assert record["revision"] == entry.sha and record["catalog"]["pin"] == entry.sha

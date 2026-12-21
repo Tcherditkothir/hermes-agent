@@ -472,6 +472,25 @@ def invalidate_live_cache_for_home(home: Path) -> None:
 # installed plugin), so the dashboard event loop stalled for minutes.
 _live_fetch_failed_until = 0.0
 
+#: The decoded live cache, keyed by the file's stat signature. The published document is 2-6 MB and
+#: ``fetch_live_catalog`` runs on every plugin lookup: it is read and decoded once until it changes.
+#: The payload object is shared, so ``load_catalog_live`` can memoize the merged entries on its
+#: identity — callers must treat the returned document as read-only.
+_live_cache_memo: Optional[tuple[tuple, dict[str, Any]]] = None
+
+
+def _read_live_cache(cache: Path) -> Any:
+    """The cached live catalog document, decoded once per file signature (any JSON value)."""
+    global _live_cache_memo
+    st = cache.stat()
+    signature = (str(cache), st.st_mtime_ns, st.st_size)
+    memo = _live_cache_memo
+    if memo is not None and memo[0] == signature:
+        return memo[1]
+    data = json.loads(cache.read_text(encoding="utf-8-sig"))
+    _live_cache_memo = (signature, data)
+    return data
+
 
 def live_fetch_recently_failed() -> bool:
     """True when the most recent live catalog HTTP fetch failed within the failure-TTL window."""
@@ -487,7 +506,7 @@ def _stale_live_cache(cache: Path) -> Optional[dict[str, Any]]:
     try:
         if not cache.is_file():
             return None
-        data = json.loads(cache.read_text(encoding="utf-8-sig"))
+        data = _read_live_cache(cache)
         if not isinstance(data, dict):
             return None
         if time.time() - cache.stat().st_mtime > LIVE_CATALOG_MAX_STALE_SECONDS:
@@ -561,7 +580,7 @@ def fetch_live_catalog(*, force: bool = False) -> Optional[dict[str, Any]]:
     cache = _live_cache_path()
     try:
         if not force and cache.is_file() and time.time() - cache.stat().st_mtime < LIVE_CATALOG_TTL_SECONDS:
-            data = json.loads(cache.read_text(encoding="utf-8-sig"))
+            data = _read_live_cache(cache)
             _live_fetch_failed_until = 0.0
             return data
     except Exception as exc:
@@ -737,14 +756,30 @@ def _catalog_payload() -> Optional[dict[str, Any]]:
     return (_update_catalog.get() or fetch_live_catalog)()
 
 
+#: Merged entries for the payload they were built from (and the checkout's catalog date): every
+#: plugin lookup rebuilds the merge and walks the ~3,200 in-tree entries otherwise, and a
+#: multiplexed gateway looks one entry up per plugin per profile. The payload reference is kept so
+#: its identity stays unique while memoized.
+_live_entries_memo: Optional[tuple[Any, Optional[float], list[PluginCatalogEntry]]] = None
+
+
 def load_catalog_live() -> list[PluginCatalogEntry]:
     """Entries from the live (or cached) catalog, else the in-tree catalog. When both name an entry at
     different pins the NEWER source supplies it — right after ``hermes update`` bumps an in-tree pin,
     a cache fetched before the bump must not re-install the old one (see :func:`_prefer_in_tree_entry`)."""
-    merged = entries_from_live_payload(_catalog_payload())
+    global _live_entries_memo
+    payload = _catalog_payload()
+    tree_time = in_tree_catalog_time()
+    memo = _live_entries_memo
+    if memo is not None and memo[0] is payload and memo[1] == tree_time:
+        return list(memo[2])
+    merged = entries_from_live_payload(payload)
     if merged is not None:
-        return merged
-    return [dataclasses.replace(e, shipped_fallback=True) for e in load_catalog()]
+        entries = merged
+    else:
+        entries = [dataclasses.replace(e, shipped_fallback=True) for e in load_catalog()]
+    _live_entries_memo = (payload, tree_time, entries)
+    return list(entries)
 
 
 # Curated display fields a published doc older than the field does not carry. ``generated_at`` is the

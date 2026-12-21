@@ -163,3 +163,53 @@ def test_auto_apply_reads_quoted_words_as_the_word(tmp_path, monkeypatch, raw, e
     assert cad.auto_apply_enabled() is expected
     if raw is None:  # the readers without merged defaults (gateway, TUI) land on the same answer
         assert cad.auto_apply_enabled(lambda _section, _key: None) is True
+
+
+def test_multiplex_plugin_check_is_bounded_per_tick_and_shares_one_catalog_snapshot(tmp_path, monkeypatch):
+    """A multiplexed gateway serves every profile home: a restart can leave dozens of markers stale
+    at once, so one housekeeping tick checks at most ``_PLUGIN_UPDATE_CHECK_PROFILES_PER_TICK`` DUE
+    profiles (the rest stay due for the next tick) and the whole pass shares ONE live-catalog
+    snapshot (``refresh_catalog_once``) instead of fetching the 2-6 MB document per profile."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import gateway.code_skew as code_skew
+    import gateway.run as gateway
+    from hermes_cli import plugin_catalog
+
+    homes = [(f"p{i}", tmp_path / f"home{i}") for i in range(5)]
+    for _name, home in homes:
+        home.mkdir()
+    done, seen, inside_refresh, current = set(), [], [], {"home": None}
+
+    @contextmanager
+    def scope(home):
+        current["home"] = home
+        try:
+            yield
+        finally:
+            current["home"] = None
+
+    def check_due():
+        return current["home"] not in done
+
+    def gateway_check(log=None):
+        seen.append(current["home"])
+        inside_refresh.append(plugin_catalog._update_catalog.get() is not None)
+        done.add(current["home"])
+
+    monkeypatch.setattr(code_skew, "detect_code_skew", lambda: None)
+    monkeypatch.setattr(gateway, "_multiplex_profile_homes", lambda config: homes)
+    monkeypatch.setattr(gateway, "_profile_runtime_scope", scope)
+    monkeypatch.setattr(cad, "check_due", check_due)
+    monkeypatch.setattr(cad, "maybe_run_gateway_check", gateway_check)
+    runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True))
+
+    limit = gateway._PLUGIN_UPDATE_CHECK_PROFILES_PER_TICK
+    gateway._housekeeping_plugin_update_check(runner)
+    assert seen == [home for _name, home in homes[:limit]]
+    assert inside_refresh == [True] * limit
+
+    gateway._housekeeping_plugin_update_check(runner)  # the profiles still due, next tick
+    assert seen == [home for _name, home in homes]
+    assert done == {home for _name, home in homes}

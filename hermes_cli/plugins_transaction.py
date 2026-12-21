@@ -1,10 +1,13 @@
 """Publish plugin code and its dependency selection through one recoverable handoff."""
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 import shutil
+
+logger = logging.getLogger(__name__)
 
 
 def recover_plugin_publication(project: Path, row: dict, journal: Path) -> None:
@@ -12,6 +15,98 @@ def recover_plugin_publication(project: Path, row: dict, journal: Path) -> None:
     from hermes_cli.runtime_state import _recover_plugin_publication
 
     _recover_plugin_publication(project, row, journal)
+
+
+# ── the prepared catalog pin tree ────────────────────────────────────────────────────────────
+# One multiplexed gateway serves dozens of profile homes from one checkout, and a catalog re-pin is
+# the same ``(repo, pin, subdir)`` tree for every one of them: cloning and scanning it per home
+# repeated the same work ~60× (a restart's catch-up held the gateway for an hour). The first home
+# clones + scans and keeps the tree under the ROOT home's cache; the rest copy those exact bytes.
+# An entry is only written after the scan passed, and a copy is only reused after re-verifying the
+# pin/repo/subdir, the scanner version, the catalog entry's reviewed findings and the tree digest.
+
+_CATALOG_TREE_CACHE = ("cache", "plugin-catalog-trees")
+
+
+def _catalog_tree_cache_root() -> Path:
+    """``<root>/cache/plugin-catalog-trees`` — the root home, never the profile's own."""
+    from hermes_constants import get_process_hermes_home, profile_layout_root
+
+    return profile_layout_root(get_process_hermes_home()).joinpath(*_CATALOG_TREE_CACHE)
+
+
+def _catalog_tree_key(catalog_entry) -> str:
+    return f"{catalog_entry.name}-{catalog_entry.sha[:12]}"
+
+
+def _reviewed_fingerprint(reviewed) -> str:
+    """What the scan was told to treat as maintainer-reviewed (the catalog entry's findings)."""
+    import dataclasses
+    import hashlib
+    import json
+
+    rows = [dataclasses.asdict(r) if dataclasses.is_dataclass(r) else getattr(r, "__dict__", {}) for r in reviewed or ()]
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def cached_catalog_tree(catalog_entry, git_url: str, subdir: str | None):
+    """``(tree, notes)`` for a catalog pin this install already cloned AND scanned, else ``None``."""
+    import json
+
+    from hermes_cli.plugins_install_scan import PLUGIN_SCANNER_VERSION
+    from pm.store import tree_digest
+
+    root = _catalog_tree_cache_root() / _catalog_tree_key(catalog_entry)
+    tree, meta_path = root / "tree", root / "meta.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or not tree.is_dir():
+        return None
+    if (meta.get("sha") != catalog_entry.sha or meta.get("repo") != git_url
+            or (meta.get("subdir") or None) != (subdir or None)
+            or meta.get("scanner_version") != PLUGIN_SCANNER_VERSION
+            or meta.get("reviewed") != _reviewed_fingerprint(getattr(catalog_entry, "reviewed_scan_findings", ()))):
+        return None
+    try:
+        if tree_digest(tree) != meta.get("digest"):
+            return None
+    except OSError:
+        return None
+    return tree, [str(note) for note in meta.get("notes") or ()]
+
+
+def store_catalog_tree(catalog_entry, git_url: str, subdir: str | None, staged: Path, notes) -> None:
+    """Keep *staged* (a catalog pin that just passed the scan) for the next profile home. Never raises."""
+    import json
+    import os
+    import tempfile
+
+    from hermes_cli.plugins_install_scan import PLUGIN_SCANNER_VERSION
+    from pm.store import tree_digest
+
+    try:
+        root = _catalog_tree_cache_root()
+        final = root / _catalog_tree_key(catalog_entry)
+        if final.exists():
+            return
+        root.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix=f".{final.name}.", dir=root))
+        try:
+            shutil.copytree(staged, tmp / "tree", symlinks=True)
+            meta = {"name": catalog_entry.name, "repo": git_url, "subdir": subdir or None,
+                    "sha": catalog_entry.sha, "digest": tree_digest(tmp / "tree"),
+                    "scanner_version": PLUGIN_SCANNER_VERSION,
+                    "reviewed": _reviewed_fingerprint(getattr(catalog_entry, "reviewed_scan_findings", ())),
+                    "notes": [str(note) for note in notes or ()]}
+            (tmp / "meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp, final)
+        finally:
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+    except Exception:
+        logger.debug("catalog tree cache not stored for %s", getattr(catalog_entry, "name", "?"), exc_info=True)
 
 
 def publish_plugin(staged: Path, target: Path, old_metadata: dict, new_metadata: dict,
@@ -189,10 +284,25 @@ def update_plugin(
     with tempfile.TemporaryDirectory(prefix=".update-", dir=target.parent) as directory:
         staged = Path(directory) / "plugin"
         try:
+            pre_scanned = False
+            git_url = subdir = None
             if catalog_entry:
                 git_url, subdir = pc._resolve_git_url(source)
-                revision = pc._clone_plugin_repo(staged, git_url, catalog_entry.sha, subdir)
-                staged = pc._resolve_subdir_within(staged, subdir) if subdir else staged
+                prepared = cached_catalog_tree(catalog_entry, git_url, subdir)
+                if prepared is not None:
+                    # This install already cloned AND scanned these exact bytes for another profile
+                    # home (same repo/pin/subdir): mirror them instead of cloning and scanning the
+                    # same tree again — a multiplexed gateway serves dozens of homes at one pin.
+                    shutil.copytree(prepared[0], staged, symlinks=True)
+                    revision = catalog_entry.sha
+                    pre_scanned = True
+                    if scan_notes is not None:
+                        scan_notes.extend(prepared[1])
+                else:
+                    from hermes_cli.plugins_cmd_install import _clone_pinned
+
+                    revision = _clone_pinned(staged, git_url, catalog_entry.sha, subdir)
+                    staged = pc._resolve_subdir_within(staged, subdir) if subdir else staged
                 output = f"Updated to catalog pin {revision}"
                 catalog_record = {
                     "name": catalog_entry.name,
@@ -242,10 +352,17 @@ def update_plugin(
             pc._check_manifest_version(manifest, installed_name)
             # A catalog re-pin checked out exactly ``catalog_entry.sha``, so its reviewed findings apply
             # (to files still holding the pinned bytes: the scan drops them for carried-over files).
-            pc._scan_merged_tree(staged, source, merged, force=force, scan_decision_cb=scan_decision_cb,
-                                 reviewed_pin=catalog_entry is not None,
-                                 reviewed=catalog_entry.reviewed_scan_findings if catalog_entry else (),
-                                 notes=scan_notes)
+            # A tree mirrored from the cache was scanned (and only cached) at this exact pin, repo,
+            # subdir, scanner version and reviewed-findings set; a carried user file still re-scans.
+            if not (pre_scanned and not merged):
+                pc._scan_merged_tree(staged, source, merged, force=force, scan_decision_cb=scan_decision_cb,
+                                     reviewed_pin=catalog_entry is not None,
+                                     reviewed=catalog_entry.reviewed_scan_findings if catalog_entry else (),
+                                     notes=scan_notes)
+            if catalog_entry and not pre_scanned and not merged:
+                # Nothing was carried over: these are the pin's own bytes, just scanned — keep them
+                # for the next profile home of this install.
+                store_catalog_tree(catalog_entry, git_url, subdir, staged, scan_notes)
             pc._copy_example_files(staged, pc._console())
             _refresh_declared_dependencies(target, staged, manifest, interactive=interactive)
             if tree_digest(target) != before:

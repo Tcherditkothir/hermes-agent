@@ -4038,14 +4038,57 @@ def _housekeeping_curator(idle_fence=None) -> None:
     run_idle_jobs(idle_for_seconds=float("inf"), on_summary=lambda msg: logger.info("curator: %s", msg), fence=idle_fence)
 
 
-def _housekeeping_plugin_update_check() -> None:
+#: Due profiles one multiplexed gateway housekeeping tick may check. A restart can leave dozens of
+#: profile markers stale at once (``plugins.auto_update_check_hours``, default 24 h): each due
+#: profile may re-pin catalog plugins, so the sweep is bounded per tick and the profiles still due
+#: are picked up by the following ticks instead of holding the housekeeping thread for an hour.
+_PLUGIN_UPDATE_CHECK_PROFILES_PER_TICK = 4
+
+
+def _housekeeping_plugin_update_check(runner=None) -> None:
     """Plugin update-check cadence (plugins_cadence): due-gated, receipt-surfaced, auto-apply via the
     manual update pipeline. Skipped (stays due) while the checkout moved under this gateway: an
-    applied update would hot-load new plugin code into the pre-update process (#168534)."""
+    applied update would hot-load new plugin code into the pre-update process (#168534).
+
+    One multiplexed gateway serves every profile home: this pass checks at most
+    ``_PLUGIN_UPDATE_CHECK_PROFILES_PER_TICK`` DUE profiles per tick (the rest stay due for the
+    next tick) and shares one live-catalog snapshot, one PM worker and one clone per catalog pin
+    across them — the same catalog pin is the same tree for every profile."""
     from gateway.code_skew import detect_code_skew
     from hermes_cli.plugins_cadence import maybe_run_gateway_check
-    if detect_code_skew() is None:
+    if detect_code_skew() is not None:
+        return
+    config = getattr(runner, "config", None)
+    if runner is None or not getattr(config, "multiplex_profiles", False):
         maybe_run_gateway_check(log=logger)
+        return
+    from contextlib import ExitStack
+
+    from hermes_cli.plugin_catalog import refresh_catalog_once
+    from hermes_cli.plugins_cadence import check_due
+    from hermes_cli.plugins_cmd_install import shared_clones
+    from pm.client import one_worker
+
+    checked = 0
+    with ExitStack() as stack:
+        # One catalog snapshot for the whole pass: a forced fetch per profile downloaded and
+        # decoded the same 2-6 MB document ~60×. The fetch stays lazy until a profile is due.
+        stack.enter_context(refresh_catalog_once())
+        for profile_name, profile_home in _multiplex_profile_homes(config):
+            if checked >= _PLUGIN_UPDATE_CHECK_PROFILES_PER_TICK:
+                logger.debug("plugin update check: %d due profile(s) checked this tick, rest next tick", checked)
+                break
+            try:
+                with _profile_runtime_scope(Path(profile_home)):
+                    if not check_due():
+                        continue
+                    if checked == 0:
+                        stack.enter_context(one_worker())
+                        stack.enter_context(shared_clones())
+                    maybe_run_gateway_check(log=logger)
+                    checked += 1
+            except Exception as exc:
+                logger.debug("Plugin update check for profile %s skipped: %s", profile_name, exc)
 
 
 def _launch_sessions_dir(config) -> Optional[tuple[Path, Path]]:
@@ -4208,8 +4251,9 @@ def _start_gateway_housekeeping(
                 _housekeeping_state_db_maintenance(_launch))),
         # Due-gated inside: the first tick after startup runs an overdue check, not tick 60.
         # Per served profile: plugins dir, last-run marker and plugins.auto_apply are all the
-        # profile's own (get_hermes_home()/load_config_readonly() bind to the scope).
-        (1, "Plugin update check", profile_scoped_chore(runner, _housekeeping_plugin_update_check)),
+        # profile's own (get_hermes_home()/load_config_readonly() bind to the scope). Bounded per
+        # tick under multiplex (see the function): a restart's catch-up no longer holds this thread.
+        (1, "Plugin update check", lambda: _housekeeping_plugin_update_check(runner)),
         (1, "Deferred FTS retry tick", _housekeeping_deferred_fts_retry),
         (1, "Settled result compaction tick", housekeeping_settled_results),
         (1, "gateway housekeeping memory trim", _housekeeping_memory_trim),

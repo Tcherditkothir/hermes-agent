@@ -509,3 +509,34 @@ def test_load_catalog_cached_merges_like_live_without_network(tmp_path, monkeypa
     os.utime(cache, (expired, expired))
     assert pc.load_catalog_cached() is None
     assert pc.live_cache_signature() is None
+
+
+def test_load_catalog_live_memoizes_the_merge_until_payload_or_checkout_date_moves(tmp_path, monkeypatch):
+    """Every plugin lookup rebuilt the merged entries and walked the ~3,200 in-tree entries: one
+    payload object now serves a whole pass (a multiplexed gateway looks one entry up per plugin per
+    profile). A rewritten cache document is a new payload, and a moved checkout catalog date a new
+    merge — both recompute."""
+    _fresh_cache(tmp_path, monkeypatch, {"entries": [_entry("first")], "removed": []})
+    calls = []
+    real = pc.entries_from_live_payload
+
+    def counting(payload):
+        calls.append(payload)
+        return real(payload)
+
+    monkeypatch.setattr(pc, "entries_from_live_payload", counting)
+    monkeypatch.setattr(pc, "load_catalog", lambda catalog_dir=None: [])
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 100.0)
+    monkeypatch.setattr(pc, "_live_entries_memo", None)
+
+    assert [e.name for e in pc.load_catalog_live()] == ["first"]
+    assert [e.name for e in pc.load_catalog_live()] == ["first"]
+    assert len(calls) == 1
+
+    _fresh_cache(tmp_path, monkeypatch, {"entries": [_entry("second-and-longer")], "removed": []})
+    assert [e.name for e in pc.load_catalog_live()] == ["second-and-longer"]
+    assert len(calls) == 2
+
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 200.0)
+    pc.load_catalog_live()
+    assert len(calls) == 3
