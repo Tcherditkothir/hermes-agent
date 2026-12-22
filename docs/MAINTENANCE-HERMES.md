@@ -43,6 +43,7 @@ Sauron (projet *Maintien Hermes-V1K1*, `sauron=ON`) surveille les releases/commi
 | 2bis | 2026-12-21 | issues fork #1/#2 | `gateway/shutdown_forensics.py`, `gateway/run.py`, `plugins_transaction.py` | `v1k-1.0.8.2` (`c573bfcf003`), `v1k-1.0.8.3` (`409ed86a53b`) |
 | hors veille | 2026-12-21 | carte t_337ab39c | garde-fous kanban délégation worker (`tools/kanban_tools.py`) | `v1k-1.0.8.4` (`7b02600f097`) |
 | 3 | 2026-12-21 | v1.0.8 (`a6a705983d`) → main `db230aed6d41` (356 commits) | 12 ports (approval gate ×8, redaction Slack, ledger usage ×3, one-shot délégation) + fixture test `barestop` | `v1k-1.0.8.5` |
+| 4 | 2026-12-22 | main `db230aed6d41` → main `9d3cb1c5457a` (785 commits ; 439 flotte triés un à un) | 18 ports (gateway ×4, state.db/FTS ×1, plugins/providers ×3, CLI ×5, agent ×2, perf ×3) | `v1k-1.0.8.6` |
 
 Note : `.4` a été posé pendant la passe 3 par la carte t_337ab39c ; son commit `7b02600f097`
 est construit sur les ports de la passe 3 (`fec63e7d183`) — le tag `.5` marque la clôture de la
