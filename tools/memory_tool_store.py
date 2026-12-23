@@ -3,6 +3,7 @@ Entries are joined by ``ENTRY_DELIMITER``; budgets are in chars (model-independe
 Module state that tests monkeypatch (``get_memory_dir``, ``fcntl``/``msvcrt``) stays
 in ``tools.memory_tool`` and is read lazily."""
 
+import hashlib
 import logging
 import os
 import re
@@ -335,6 +336,12 @@ class MemoryStore:
 
     def _entries_for(self, target: str) -> list[str]:
         return self.user_entries if target == "user" else self.memory_entries
+
+    def committed_version(self, target: str) -> str:
+        """Content version of *target*'s committed entries: equal text, equal version, in any
+        process. A memory provider that consolidates can skip a scope whose version it has seen."""
+        joined = ENTRY_DELIMITER.join(self._entries_for(target))
+        return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
 
     def _set_entries(self, target: str, entries: list[str]):
         setattr(self, "user_entries" if target == "user" else "memory_entries", entries)
