@@ -46,6 +46,7 @@ Sauron (projet *Maintien Hermes-V1K1*, `sauron=ON`) surveille les releases/commi
 | 4 | 2026-12-22 | main `db230aed6d41` → main `9d3cb1c5457a` (785 commits ; 439 flotte triés un à un) | 18 ports (gateway ×4, state.db/FTS ×1, plugins/providers ×3, CLI ×5, agent ×2, perf ×3) | `v1k-1.0.8.6` |
 | 5 | 2026-12-23 | main `9d3cb1c5457a` → main `daade848aa69` (826 commits ; 434 flotte triés un à un) | 21 ports (kanban ×3, skills ×4, mémoire ×3, gateway ×3, agent ×3, CLI ×1, dashboard ×1, outils ×1, computer-use ×1, auth ×1) + adaptation `MemoryStore.committed_version` (méthode de `f318437eddc`, hors fenêtre) | `v1k-1.0.8.7` |
 | 6 | 2026-12-24 | main `daade848aa69` → main `b59bd9698df` (343 commits ; 197 candidats flotte triés un à un) | 13 ports (kanban ×1, execute_code ×1, gateway ×1, api-server ×1, files ×1, agent ×2, sessions ×2, skills ×2, pm ×1, curator ×1) | `v1k-1.0.8.8` |
+| 7 | 2026-12-25 | main `b59bd9698df` → main `5abc6e4a311` (243 commits ; 154 candidats flotte triés un à un) | 15 ports (code-execution ×5, compression ×4, gateway ×1, local-models ×1, plugins ×1, cli ×1, skills ×1, sessions ×1) | `v1k-1.0.8.9` |
 
 Note : `.4` a été posé pendant la passe 3 par la carte t_337ab39c ; son commit `7b02600f097`
 est construit sur les ports de la passe 3 (`fec63e7d183`) — le tag `.5` marque la clôture de la
