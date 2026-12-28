@@ -807,9 +807,9 @@ class TestContextAwareCorrectness:
         from tools.builtin.files.fuzzy import _strategy_context_aware
 
         prefix = "x\n" * 12000
-        pattern = "a" * 6000
+        pattern = "a" * 6000 + "\nb"
         start = time.perf_counter()
-        assert _strategy_context_aware(prefix + "a" * 4000, pattern) == [(len(prefix), len(prefix) + 4000)]
+        assert _strategy_context_aware(prefix + "a" * 4000 + "\nb", pattern) == [(len(prefix), len(prefix) + 4002)]
         assert time.perf_counter() - start < 2.0
 
     def test_no_match_on_large_file_is_fast(self):
@@ -945,3 +945,29 @@ def test_lf_copy_does_not_hide_crlf_copy():
 def test_crlf_promotion_respects_paths_and_whole_lines(content, old, new, expected):
     out, count, _, error = fuzzy_find_and_replace(content, old, new, keep_line_endings=True)
     assert (out, count, error) == (expected, 1, None)
+
+
+class TestEdittoolShapeSingleLineFailLoud:
+    """Edit-tool shape audit (#111116), smallest slice: single-line wrong
+    anchors must fail loud, not apply via similarity drift."""
+
+    def test_wrong_token_single_line_refused(self):
+        from tools.builtin.files.fuzzy import fuzzy_find_and_replace
+
+        content = "def f(v):\n    return value.strip()\n"
+        new, count, strategy, err = fuzzy_find_and_replace(
+            content, "    return value.trim()", "    return value.fixed()"
+        )
+        assert count == 0, f"wrong anchor applied via {strategy}: {new!r}"
+        assert err is not None and "Could not find" in err
+        assert content == "def f(v):\n    return value.strip()\n"
+
+    def test_exact_single_line_still_applies(self):
+        from tools.builtin.files.fuzzy import fuzzy_find_and_replace
+
+        content = "def f(v):\n    return value.strip()\n"
+        new, count, _strategy, err = fuzzy_find_and_replace(
+            content, "    return value.strip()", "    return value.fixed()"
+        )
+        assert count == 1 and err is None
+        assert "return value.fixed()" in new
