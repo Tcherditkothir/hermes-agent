@@ -99,6 +99,9 @@ _HOME_SENSITIVE_CREATE_TARGET = (
     r'(?=["\'\s;&|)`<>]|$))'
 )
 _PROJECT_SENSITIVE_WRITE_TARGET = rf'(?:{_PROJECT_ENV_PATH}|{_PROJECT_CONFIG_PATH})'
+# `.env` seul matche exactement quand `<dir>/.../.env` le fait, sans marcher le reste d'un long mot
+# depuis chaque position (adaptation locale : la constante vient de la série upstream, port partiel).
+_ENV_FILE_ANYWHERE = r'\.env(?:\.[^/\s"\'`]+)?'
 # The same files after a free `.*` (the tee rule): the bare name matches exactly when `<dir>/.../<name>` does, without
 # walking a long word's directory run from every position the `.*` backs off to (see _ENV_FILE_ANYWHERE).
 _PROJECT_SENSITIVE_WRITE_TARGET_ANYWHERE = rf'(?:{_ENV_FILE_ANYWHERE}|config\.yaml)'
