@@ -42,6 +42,20 @@ _SQLITE_EXTENSIONS = frozenset({".db", ".sqlite", ".sqlite3"})
 assert _SQLITE_EXTENSIONS <= BINARY_EXTENSIONS
 
 
+# Columnar data formats. A plain-encoded string column has no NUL in its first KB, so the byte
+# sniff alone serves the page bytes as "text". The extension does not decide by itself: real text
+# files carry these suffixes too (a git-lfs pointer, a Csound or GStreamer ``.orc`` source).
+_COLUMNAR_MAGIC: dict[str, tuple[bytes, ...]] = {
+    ".parquet": (b"PAR1",), ".parq": (b"PAR1",), ".orc": (b"ORC",),
+    ".feather": (b"FEA1", b"ARROW1"), ".arrow": (b"ARROW1",),
+}
+
+
+def is_columnar_data(path: str, sample: bytes | None) -> bool:
+    """True when ``path`` has a columnar-data suffix and ``sample`` opens with that format's magic."""
+    return bool(sample) and sample.startswith(_COLUMNAR_MAGIC.get(_lower_suffix(path), ()))
+
+
 def _lower_suffix(path: str) -> str:
     """Lower-cased final ``.suffix`` of ``path`` ("" when there is no dot)."""
     dot = path.rfind(".")

@@ -26,7 +26,7 @@ from terminal_backends.environment import FileFetchError, env_uses_host_filesyst
 from terminal_backends.local import _IS_WINDOWS, _bash_safe_path, _cwd_usable, msys_drive_to_windows
 from tools import results as _results
 from tools.user_device.routes import current_machine_shell
-from tools.builtin.files.binary import has_binary_extension
+from tools.builtin.files.binary import has_binary_extension, is_columnar_data
 from agent.file_safety import get_write_denied_error
 from tools.builtin.files.models import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
@@ -909,7 +909,7 @@ class ShellFileOperations(FileOperations):
         sample_bytes = self._sample_file_bytes(path)
         if sample_bytes is not None:
             ext_binary = has_binary_extension(path)
-            return ext_binary or self._is_likely_binary_bytes(sample_bytes), sample_bytes
+            return ext_binary or is_columnar_data(path, sample_bytes) or self._is_likely_binary_bytes(sample_bytes), sample_bytes
         sample_output = _strip_terminal_fence_leaks(self._head(path, 1000).stdout)
         return self._is_likely_binary(path, sample_output), None
 
@@ -1105,7 +1105,7 @@ class ShellFileOperations(FileOperations):
         # text heuristic over a plain sample (one extra round-trip, shells without base64).
         sample_bytes = self._decode_base64_sample(sample_seg) if sample_rc == 0 else None
         if sample_bytes is not None:
-            is_binary = self._is_likely_binary_bytes(sample_bytes)
+            is_binary = is_columnar_data(path, sample_bytes) or self._is_likely_binary_bytes(sample_bytes)
         else:
             logger.debug(
                 "read_file: no usable base64 sample for %s (base64 exit %s); "
@@ -1177,7 +1177,7 @@ class ShellFileOperations(FileOperations):
             with open(full, "rb") as fh:
                 sample = fh.read(1000)
                 ext_binary = has_binary_extension(path)
-                if ext_binary or self._is_likely_binary_bytes(sample):
+                if ext_binary or is_columnar_data(path, sample) or self._is_likely_binary_bytes(sample):
                     return self._read_binary_file(path, offset, limit, file_size, sample)
                 fh.seek(0)
                 while True:
@@ -1292,8 +1292,8 @@ class ShellFileOperations(FileOperations):
         mangled with U+FFFD and trips the binary guard. Probe the raw bytes via the backend's Python and
         transcode to UTF-8 when a BOM or the zero-byte parity heuristic identifies UTF-16.
         """
-        utf16_result = self._try_read_utf16(path, offset, limit, file_size)
-        if utf16_result is not None:
+        columnar = is_columnar_data(path, sample_bytes)  # a few NULs in its header would pass for UTF-16
+        if not columnar and (utf16_result := self._try_read_utf16(path, offset, limit, file_size)) is not None:
             return utf16_result
         return ReadResult(
             is_binary=True, file_size=file_size,
