@@ -8,6 +8,7 @@ Legacy boolean ``required`` flags are removed from schema positions, lifting pro
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import re
 from typing import Any, Callable
