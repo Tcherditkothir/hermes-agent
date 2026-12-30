@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 
 from agent.error_classifier_missing_model import _MODEL_NOT_FOUND_MATCHERS
+from agent.provider_error_resets import names_spent_minute_window
 from agent.retry_utils import reset_delay_from_message
 
 logger = logging.getLogger(__name__)
