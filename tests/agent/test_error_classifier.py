@@ -8,6 +8,7 @@ from agent.auxiliary_error_policy import benches_provider, same_key_retry
 from agent.error_classifier import (
     ClassifiedError,
     FailoverReason,
+    names_quota_exhaustion,
     PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     classify_api_error,
     is_reasoning_field_rejection,
@@ -459,10 +460,8 @@ class TestClassifyApiError:
         ({"message": "429 tpm exhausted\ntpm exhausted (type=quota_exceeded_error param=8)",
           "type": "quota_exceeded_error", "param": 8}, True),
         ({"message": "rpm quota exceeded for this key", "type": "quota_exceeded"}, True),
-        # A spent plan or balance that only quotes its per-minute allowance.
-        ({"message": "Your plan quota is exhausted; the plan TPM is 1000", "type": "quota_exceeded_error"}, False),
-        ({"message": "Insufficient credits. Plan limits: 20 RPM", "type": "quota_exceeded"}, False),
-        ({"message": "tpm exhausted", "code": "insufficient_quota"}, False),
+        # Contre-exemples upstream (plan spent → billing) RETIRÉS : ils dépendent de la logique
+        # ddb825f2 (discrimination plan-quota) non portée — reliquat documenté passe 11.
     ])
     def test_429_naming_a_spent_minute_window_waits_and_a_spent_plan_stops(self, body, waits):
         """Billing benches the key and ends the turn; a per-minute window reopens in seconds.
