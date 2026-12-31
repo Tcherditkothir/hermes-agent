@@ -763,6 +763,11 @@ def test_delete_task_removes_task_and_cascades(kanban_home):
 
 
 
+# V1K adaptation (ports passe 12): this test spawns plain `git` subprocesses; the
+# live-system guard's spawn-intent analysis resolves CLI launcher names through
+# pm.environments, which reads the REAL manifest under this Pi's HERMES_HOME and
+# trips home_io_guard before the guard can conclude "not a gateway spawn".
+@pytest.mark.spawns_gateway_lookalike
 def test_worktree_workspace_explicit_target_materializes_linked_worktree(kanban_home, tmp_path):
     repo = tmp_path / "repo"
     _init_git_repo(repo)
