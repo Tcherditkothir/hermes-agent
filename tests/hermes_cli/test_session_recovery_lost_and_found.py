@@ -1257,6 +1257,11 @@ def test_recovery_lane_refuses_to_verify_when_rows_matched_no_layout(
 
 
 @pytest.mark.platforms("posix")  # stub sqlite3 is a /bin/sh script
+# V1K adaptation (port c8e789e78e6): the -safe argv makes the live-system guard's
+# gateway-intent analysis resolve CLI launcher names through pm.environments, which
+# reads the REAL manifest under this Pi's HERMES_HOME and trips home_io_guard. The
+# stub child here is reaped by the test itself — allow the lookalike analysis skip.
+@pytest.mark.spawns_gateway_lookalike
 def test_recover_attempts_survive_dump_stderr_beyond_pipe_buffer(tmp_path: Path) -> None:
     """A heavily damaged source makes ``.recover`` emit per-page diagnostics on
     stderr. Past the OS pipe buffer (~64KB) an undrained stderr blocks the dump
