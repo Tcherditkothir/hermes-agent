@@ -1316,9 +1316,12 @@ async def remove_env_var(body: EnvVarDelete, profile: Optional[str] = None):
     with _env_write_errors("DELETE /api/env failed"):
         from hermes_cli.credential_lifecycle import remove_provider_env_credential
 
-        result = await scoped_to_thread(
-            body.profile or profile, lambda: remove_provider_env_credential(body.key)
-        )
+        def _remove():
+            with SAVE_GATE.save():  # .env, then the config.yaml copies of the value
+                # 404 below means "not in .env": a process-only credential must survive that answer.
+                return remove_provider_env_credential(body.key, only_if_stored=True)
+
+        result = await scoped_to_thread(body.profile or profile, _remove)
         if not result.get("found"):
             raise HTTPException(status_code=404, detail=f"{body.key} not found in .env")
         return result

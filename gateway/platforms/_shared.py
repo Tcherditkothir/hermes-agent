@@ -233,6 +233,41 @@ def bridge_env_skipped() -> bool:
     return profile_scoped() or _foreign_home_load()
 
 
+# Set while one plugin's platforms are re-read (``bridge_env_only``): the names that load may write or retract.
+_BRIDGE_ONLY: contextvars.ContextVar[Optional[Callable[[str], bool]]] = contextvars.ContextVar(
+    "_BRIDGE_ONLY", default=None)
+
+
+@contextlib.contextmanager
+def bridge_env_only(owns: Callable[[str], bool]):
+    """Loads inside bridge YAML settings into ``os.environ`` only for names *owns* accepts."""
+    token = _BRIDGE_ONLY.set(owns)
+    try:
+        yield
+    finally:
+        _BRIDGE_ONLY.reset(token)
+
+
+def bridges_env(name: str) -> bool:
+    """Whether this load may write or retract *name* (see :func:`bridge_env_only`)."""
+    owns = _BRIDGE_ONLY.get()
+    return owns is None or owns(name)
+
+
+@contextlib.contextmanager
+def launch_env_refresh(name: str):
+    """Re-read exactly *name*'s ``config.yaml`` bridge from the LAUNCH profile's own config, under its
+    bound scope: the launch profile dropped *name* from its ``.env`` and what YAML supplies has to land
+    in the process env again (#181656). Every other bridged name is left untouched — this is not a
+    reload, and another setting's live value may not be replaced or dropped by it."""
+    token = _LAUNCH_GATE_RELOAD.set(True)
+    try:
+        with bridge_env_only(lambda key: key == name), _YAML_ENV_LOCK:
+            yield
+    finally:
+        _LAUNCH_GATE_RELOAD.reset(token)
+
+
 def _supplied_by_operator(name: str) -> bool:
     """True when ``name`` came from the launch profile's ``.env`` or an external secret source (vault,
     1Password...): a deliberate value that wins (#109032).
