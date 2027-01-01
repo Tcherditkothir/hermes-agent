@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -18,9 +19,19 @@ from typing import Any, Optional
 from typing import TYPE_CHECKING
 import contextlib
 
-from hermes_cli.kanban_constants import task_path_segment
 from hermes_cli.worktree_ops import release_lsp_clients, seed_first_commit
 from utils.git import run_git
+
+# Salvage from upstream 6624966be45 (kanban_constants) — module absent de v1k/fleet :
+# un id de tâche qui est une seule composante de chemin, sans point-dot ni séparateur.
+_TASK_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+
+
+def task_path_segment(task_id: str) -> str:
+    """Return ``task_id`` if it is a single plain path component, else raise ``ValueError``."""
+    if not isinstance(task_id, str) or not _TASK_PATH_SEGMENT_RE.fullmatch(task_id):
+        raise ValueError(f"invalid task id {task_id!r}: must be a single path component")
+    return task_id
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
