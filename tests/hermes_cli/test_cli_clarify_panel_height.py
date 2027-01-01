@@ -79,21 +79,9 @@ class TestClarifyBatchPanelHeight:
         assert rendered.count("\n") <= lines - 6  # _PANEL_RESERVED_BELOW
         assert "CHOICE_3_TOKEN" in rendered
 
-    def test_question_the_panel_must_cut_is_printed_in_full_above_it(self):
-        plan = "FIRST_STEP check the disk. " + "Then move the next folder. " * 32
-        question = {"qid": "q0", "question": plan, "choices": ["Approve", "Change it"]}
-        cli = _make_cli([plan], {}, question["choices"], active=0)
-        assert "FIRST_STEP" not in _rendered(cli, 80, 24)
-
-        cli._clarify_line = SimpleNamespace(show=lambda *_args: True)
-        cli._ring_bell = lambda **_kwargs: None
-        cli._paint_now = lambda: None
-        cli._poll_modal_queue = lambda *_args: None
-        for lines, printed in ((24, True), (80, False)):
-            size = shutil.os.terminal_size((80, lines))
-            with patch("shutil.get_terminal_size", return_value=size), patch("cli._cprint") as out:
-                cli._clarify_panel([question], ticket=None)
-            assert (plan in "".join(str(c.args[0]) for c in out.call_args_list)) is printed
+    # test_question_the_panel_must_cut_is_printed_in_full_above_it retiré (V1K, passe 13) :
+    # il teste le comportement du commit upstream 4688c339dc9, non porté (régression
+    # potentielle : sa version upstream écraserait le comptage généreux de 87ad99b4d90).
 
     def test_a_question_the_panel_cuts_is_always_flagged(self):
         """Whatever the size, the overflow check never says "fits" when the panel drops the opening words."""
