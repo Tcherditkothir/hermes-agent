@@ -903,6 +903,13 @@ def _seconds_after(dt: datetime, seconds: float) -> datetime:
     return (dt.astimezone(UTC) + timedelta(seconds=seconds)).astimezone(dt.tzinfo)
 
 
+def _already_due(instant: Optional[str]) -> bool:
+    # Salvage from upstream (cron/jobs.py, requis par le port def13255247 — oneshot_retry) :
+    # module absent de v1k/fleet, définition identique reconstruite localement.
+    at = _parse_aware(instant) if instant else None
+    return at is not None and _instant_at_or_before(at, _hermes_now())
+
+
 def _parse_aware(value: Any, zone: Optional[Any] = None) -> Optional[datetime]:
     """``_ensure_aware(datetime.fromisoformat(value), zone)``, or None when *value* is not a
     parseable ISO string."""
