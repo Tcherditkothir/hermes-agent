@@ -330,11 +330,15 @@ def _skills_prompt(agent: Any) -> str:
     categories to names-only — never hidden, every name stays visible."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
-    from agent.context_engine.host import _callable_tool_names
     from tools import schemas as tool_schemas
     # A tool deferred behind the ``tool_call`` bridge is still available to the session, so a skill that
     # requires it must stay listed; valid_tool_names holds only the model-facing (post-deferral) tools.
-    available_tools = set(_callable_tool_names(agent))
+    # Adaptation V1K : _callable_tool_names (agent.context_engine.host) n'existe pas dans v1k/fleet —
+    # calcul inline à partir de agent.tool_executor._tool_search_scoped_names.
+    from agent.tool_executor import _tool_search_scoped_names
+    from tools import deferral as _deferral_ts
+    direct = frozenset(getattr(agent, "valid_tool_names", None) or ())
+    available_tools = set(direct | _tool_search_scoped_names(agent) if _deferral_ts.TOOL_CALL_NAME in direct else direct)
     avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in available_tools} - {None, ""}
     try:
         from agent.coding_context import coding_compact_skill_categories
