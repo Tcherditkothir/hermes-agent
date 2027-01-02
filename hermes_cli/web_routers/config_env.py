@@ -1315,6 +1315,7 @@ async def remove_env_var(body: EnvVarDelete, profile: Optional[str] = None):
     # OAuth/device-code/manual pool entries for the same provider are preserved.
     with _env_write_errors("DELETE /api/env failed"):
         from hermes_cli.credential_lifecycle import remove_provider_env_credential
+        from hermes_cli.web_routers.save_gate import SAVE_GATE
 
         def _remove():
             with SAVE_GATE.save():  # .env, then the config.yaml copies of the value
