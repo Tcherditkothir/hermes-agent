@@ -238,7 +238,8 @@ def _transcribe_openai(
                                "Set stt.openai.model: %s to silence this.",
                                model_name, exc, OPENAI_SUCCESSOR_MODEL, OPENAI_SUCCESSOR_MODEL)
         result = _run(client, OPENAI_SUCCESSOR_MODEL)
-        _refused_openai_models.add((api_key, model_name))
+        if result["success"]:  # only once the replacement really answered
+            _refused_openai_models.add((api_key, model_name))
         return result
 
     follows_openai = (provider_label == "openai" and model_name in RETIRING_OPENAI_MODELS
