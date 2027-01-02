@@ -67,6 +67,23 @@ RETIRED_GROQ_MODELS = frozenset({"distil-whisper-large-v3-en"})
 RETIRING_OPENAI_MODELS = frozenset({"whisper-1", "gpt-4o-mini-transcribe", "gpt-4o-transcribe"})
 OPENAI_SUCCESSOR_MODEL = "gpt-transcribe"
 
+
+def serves_openai_models(base_url) -> bool:
+    """OpenAI itself or the managed Nous gateway to it, never someone's own OpenAI-compatible
+    server (upstream a671bfaceb2 — passe 14 : the replacement is only used where OpenAI answers)."""
+    from urllib.parse import urlparse
+    try:
+        host = (urlparse(str(base_url or OPENAI_BASE_URL)).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host == "api.openai.com":
+        return True
+    try:
+        from speech.voice.client_config import _is_managed_audio_gateway
+        return bool(_is_managed_audio_gateway(base_url))
+    except Exception:
+        return False
+
 # Providers with native handlers. ``agent.transcription_registry`` rejects plugins registering
 # under these names, and the dispatcher short-circuits them before command/plugin lookup.
 # Each built-in STT provider and the one name users see for it: the Speech-to-Text picker rows
